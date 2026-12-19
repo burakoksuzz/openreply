@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { mockPrisma, queueAdd, readComments } = vi.hoisted(() => ({
   mockPrisma: {
     $queryRaw: vi.fn(),
-    automation: { findMany: vi.fn() },
+    automation: { findMany: vi.fn(), count: vi.fn() },
     dmLog: { findMany: vi.fn() },
     operationalEvent: { create: vi.fn() },
   },
@@ -33,7 +33,10 @@ vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 
 import {
   adMediaFor,
+  invalidateSweepPlan,
+  loadSweepPlan,
   reconcileComments,
+  resetSweepState,
 } from "../lib/polling/comment-reconciler";
 
 const POST = "18023946917554990";
@@ -78,7 +81,9 @@ describe("adMediaFor", () => {
 
 describe("comment polling does not recreate unsafe sends", () => {
   beforeEach(() => {
+    resetSweepState();
     queueAdd.mockReset();
+    mockPrisma.automation.count.mockResolvedValue(0);
     mockPrisma.operationalEvent.create.mockResolvedValue({});
     mockPrisma.$queryRaw.mockResolvedValue([]);
     mockPrisma.automation.findMany.mockResolvedValue([
@@ -135,4 +140,134 @@ describe("comment polling does not recreate unsafe sends", () => {
         expect(data.commentId).toBe("new");
     },
   );
+});
+
+describe("the sweep lets the database sleep between plan reloads", () => {
+  const campaign = {
+    id: "campaign",
+    name: "Campaign",
+    workspaceId: "workspace",
+    postId: POST,
+    matchAnyWord: false,
+    keywords: ["KALKAN"],
+    publicReplyEnabled: true,
+    instagramAccount: {
+      id: "connection",
+      instagramId: "owner",
+      provider: "META",
+      accessToken: "test",
+    },
+  };
+
+  beforeEach(() => {
+    resetSweepState();
+    queueAdd.mockReset();
+    mockPrisma.automation.findMany.mockReset().mockResolvedValue([campaign]);
+    mockPrisma.automation.count.mockReset().mockResolvedValue(0);
+    mockPrisma.$queryRaw.mockReset().mockResolvedValue([]);
+    mockPrisma.dmLog.findMany.mockReset().mockResolvedValue([]);
+    mockPrisma.operationalEvent.create.mockReset().mockResolvedValue({});
+    readComments.mockReset();
+  });
+
+  it("does not touch the database when nothing new needs an answer", async () => {
+    readComments.mockResolvedValue([
+      {
+        id: "answered",
+        text: "KALKAN",
+        from: { id: "reader" },
+        timestamp: new Date().toISOString(),
+        replies: { data: [{ from: { id: "owner" } }] },
+      },
+      {
+        id: "other",
+        text: "harika video",
+        from: { id: "reader-2" },
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+
+    await reconcileComments();
+    const afterFirst = {
+      findMany: mockPrisma.automation.findMany.mock.calls.length,
+      count: mockPrisma.automation.count.mock.calls.length,
+      raw: mockPrisma.$queryRaw.mock.calls.length,
+    };
+    await reconcileComments();
+    await reconcileComments();
+
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(afterFirst.findMany);
+    expect(mockPrisma.automation.count).toHaveBeenCalledTimes(afterFirst.count);
+    expect(mockPrisma.$queryRaw).toHaveBeenCalledTimes(afterFirst.raw);
+    expect(mockPrisma.dmLog.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.operationalEvent.create).not.toHaveBeenCalled();
+    expect(queueAdd).not.toHaveBeenCalled();
+  });
+
+  it("looks a handled comment up once, not on every sweep", async () => {
+    readComments.mockResolvedValue([
+      {
+        id: "handled",
+        text: "KALKAN",
+        from: { id: "reader" },
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+    mockPrisma.dmLog.findMany.mockResolvedValue([
+      {
+        commentId: "handled",
+        status: "SENT",
+        attempts: 1,
+        dmDeliveryUnconfirmed: false,
+        publicReplySentAt: new Date(),
+        publicReplyDeliveryUnconfirmed: false,
+      },
+    ]);
+
+    await reconcileComments();
+    await reconcileComments();
+
+    expect(mockPrisma.dmLog.findMany).toHaveBeenCalledTimes(1);
+    expect(queueAdd).not.toHaveBeenCalled();
+  });
+
+  it("still enqueues a new matching comment from the cached plan", async () => {
+    readComments.mockResolvedValue([]);
+    await reconcileComments();
+    readComments.mockResolvedValue([
+      {
+        id: "fresh",
+        text: "KALKAN",
+        from: { id: "reader" },
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+    await reconcileComments();
+
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(1);
+    expect(queueAdd).toHaveBeenCalledTimes(1);
+    expect(queueAdd.mock.calls[0][1].commentId).toBe("fresh");
+  });
+
+  it("reloads the plan once it is older than the TTL, or when invalidated", async () => {
+    const now = Date.now();
+    await loadSweepPlan(now);
+    await loadSweepPlan(now + 60_000);
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(1);
+
+    await loadSweepPlan(now + 60 * 60_000);
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(2);
+
+    invalidateSweepPlan();
+    await loadSweepPlan(now + 60 * 60_000 + 1);
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not cache a failed load", async () => {
+    mockPrisma.automation.findMany.mockRejectedValueOnce(new Error("quota"));
+    await expect(reconcileComments()).rejects.toThrow("quota");
+    readComments.mockResolvedValue([]);
+    await reconcileComments();
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(2);
+  });
 });

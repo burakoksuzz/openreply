@@ -1,6 +1,10 @@
 import { createDMWorker } from "@/lib/queue/dm-worker";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
-import { reconcileComments } from "@/lib/polling/comment-reconciler";
+import {
+  invalidateSweepPlan,
+  loadSweepPlan,
+  reconcileComments,
+} from "@/lib/polling/comment-reconciler";
 import { attachPendingNextReels } from "@/lib/automation/attach-next-reel";
 import os from "node:os";
 
@@ -9,6 +13,8 @@ const startedAt = new Date().toISOString();
 const HEARTBEAT_INTERVAL_MS = 30_000;
 // Polling safety net for comments that webhooks miss. Runs in the worker because
 // it must fire every few minutes and Vercel's free crons only run once a day.
+// Between sweep-plan reloads (COMMENT_POLL_PLAN_TTL_MS) a sweep only talks to
+// Instagram, so a serverless database can suspend between polls.
 const POLL_INTERVAL_MS = Number(
   process.env.COMMENT_POLL_INTERVAL_MS ?? 5 * 60_000
 );
@@ -33,9 +39,15 @@ const heartbeatTimer = setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL_MS
 
 async function poll() {
   try {
-    const attached = await attachPendingNextReels();
-    if (attached.bound > 0 || attached.failedAccounts > 0) {
-      console.log("[DM Worker] Next-reel attachment:", attached);
+    const plan = await loadSweepPlan();
+    // Only query for "next reel" campaigns while the plan says one is waiting.
+    if (plan.pendingNextReels > 0) {
+      const attached = await attachPendingNextReels();
+      if (attached.bound > 0 || attached.failedAccounts > 0) {
+        console.log("[DM Worker] Next-reel attachment:", attached);
+      }
+      // A bound campaign now has a post to sweep: reload the plan to see it.
+      if (attached.bound > 0) invalidateSweepPlan();
     }
     await reconcileComments();
   } catch (error) {

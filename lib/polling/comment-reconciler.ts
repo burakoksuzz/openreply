@@ -20,6 +20,16 @@
  * fire once a day. Matching and sending reuse the worker's processComment, so
  * rate limiting and logging behave exactly as for webhook-delivered comments.
  *
+ * Database load: Neon-style serverless Postgres only suspends after several
+ * idle minutes, so a sweep that queried the database every five minutes kept it
+ * awake around the clock. The sweep now works from a sweep plan (active
+ * campaigns, their ad copies, decrypted account contexts) held in worker memory
+ * and reloaded every COMMENT_POLL_PLAN_TTL_MS. Between reloads a sweep only
+ * talks to Instagram; it touches the database only when a matching comment
+ * still has no owner reply and is not already known to be handled. Trade-off: a
+ * campaign created or changed in the dashboard reaches the sweep at the next
+ * reload. Webhooks are unaffected and still see it at once.
+ *
  * Known limitation, handled not fixed: comments removed by Instagram's Hidden
  * Words / spam filter may not be returned by the Graph API at all. Disable that
  * filter on the account to widen results.
@@ -49,6 +59,10 @@ const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 72);
 const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 30);
 // For "any post" campaigns, how many recent posts to scan.
 const RECENT_MEDIA_LIMIT = 10;
+// How long the in-memory sweep plan is trusted before it is reloaded from the
+// database. Longer lets the database sleep; shorter picks up dashboard changes
+// sooner.
+const PLAN_TTL_MS = Number(process.env.COMMENT_POLL_PLAN_TTL_MS ?? 60 * 60_000);
 
 interface SweepStat {
   campaign: string;
@@ -66,9 +80,8 @@ function errMessage(error: unknown): string {
   return "Unknown error";
 }
 
-/** One reconciliation pass across every active campaign. */
-export async function reconcileComments(): Promise<void> {
-  const automations = await prisma.automation.findMany({
+function loadActiveAutomations() {
+  return prisma.automation.findMany({
     where: { isActive: true },
     select: {
       id: true,
@@ -94,15 +107,76 @@ export async function reconcileComments(): Promise<void> {
       },
     },
   });
+}
+
+type SweepAutomation = Awaited<ReturnType<typeof loadActiveAutomations>>[number];
+
+export interface SweepPlan {
+  loadedAt: number;
+  automations: SweepAutomation[];
+  /** Campaigns still waiting to be bound to their "next reel". */
+  pendingNextReels: number;
+  /** Decrypted account contexts, by connection id. */
+  contexts: Map<string, InstagramContext | null>;
+  /** Ad copies of each campaign post, filled in on first use. */
+  adMedia: Map<string, string[]>;
+}
+
+let plan: SweepPlan | null = null;
+// Comments a campaign has fully handled ("automationId:commentId" -> seen at).
+// A handled comment stays handled, so it is never looked up in the database
+// again while it is inside the lookback window.
+const handledComments = new Map<string, number>();
+
+/**
+ * The current sweep plan, reloaded from the database once it is older than
+ * PLAN_TTL_MS. A failed load is not cached: the next poll tries again.
+ */
+export async function loadSweepPlan(now = Date.now()): Promise<SweepPlan> {
+  if (plan && now - plan.loadedAt < PLAN_TTL_MS) return plan;
+  const [automations, pendingNextReels] = await Promise.all([
+    loadActiveAutomations(),
+    prisma.automation.count({ where: { pendingNextReel: true } }),
+  ]);
+  plan = {
+    loadedAt: now,
+    automations,
+    pendingNextReels,
+    contexts: new Map(),
+    adMedia: new Map(),
+  };
+  const cutoff = now - LOOKBACK_HOURS * 60 * 60 * 1000;
+  for (const [key, seenAt] of handledComments)
+    if (seenAt < cutoff) handledComments.delete(key);
+  return plan;
+}
+
+/** Drop the sweep plan so the next sweep reloads it (e.g. after a campaign changes). */
+export function invalidateSweepPlan(): void {
+  plan = null;
+}
+
+/** Test hook: forget the plan and every handled comment. */
+export function resetSweepState(): void {
+  plan = null;
+  handledComments.clear();
+}
+
+/** One reconciliation pass across every active campaign. */
+export async function reconcileComments(): Promise<void> {
+  const current = await loadSweepPlan();
+  const automations = current.automations;
 
   const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
-  const tokenCache = new Map<string, InstagramContext | null>();
+  const tokenCache = current.contexts;
+  const adMediaCache = current.adMedia;
 
   for (const automation of automations) {
     const stat = await sweepCampaign({
       automation: automation,
       sinceMs: sinceMs,
       tokenCache: tokenCache,
+      adMediaCache: adMediaCache,
     }).catch(
       (error): SweepStat => ({
         campaign: automation.name,
@@ -121,6 +195,7 @@ async function sweepCampaign({
   automation,
   sinceMs,
   tokenCache,
+  adMediaCache,
 }: {
   automation: {
     id: string;
@@ -144,6 +219,7 @@ async function sweepCampaign({
   };
   sinceMs: number;
   tokenCache: Map<string, InstagramContext | null>;
+  adMediaCache: Map<string, string[]>;
 }): Promise<SweepStat> {
   const account = automation.instagramAccount;
   const stat: SweepStat = {
@@ -177,7 +253,12 @@ async function sweepCampaign({
   const mediaIds: string[] = [];
   if (automation.postId) {
     mediaIds.push(automation.postId);
-    mediaIds.push(...(await adMediaFor(automation.postId)));
+    let ads = adMediaCache.get(automation.postId);
+    if (ads === undefined) {
+      ads = await adMediaFor(automation.postId);
+      adMediaCache.set(automation.postId, ads);
+    }
+    mediaIds.push(...ads);
   } else if (automation.matchAnyPost) {
     try {
       const media = await getUserMedia({
@@ -231,7 +312,11 @@ async function sweepCampaign({
       }
       return true;
     });
-    if (needsAction.length === 0) continue;
+    // Comments already known to be fully handled need no database lookup.
+    const unknown = needsAction.filter(
+      (c) => !handledComments.has(`${automation.id}:${c.id}`)
+    );
+    if (unknown.length === 0) continue;
 
     // Second guard against races: skip comments this campaign has already fully
     // handled. "Fully handled" depends on the campaign: if it posts a public
@@ -242,7 +327,7 @@ async function sweepCampaign({
     const logs = await prisma.dmLog.findMany({
       where: {
         automationId: automation.id,
-        commentId: { in: needsAction.map((c) => c.id) },
+        commentId: { in: unknown.map((c) => c.id) },
       },
       select: {
         commentId: true, status: true, attempts: true, errorMessage: true,
@@ -258,9 +343,12 @@ async function sweepCampaign({
         log.publicReplySentAt || log.publicReplyDeliveryUnconfirmed;
       return dmStopped && replyStopped;
     }).map((log) => log.commentId));
+    const seenAt = Date.now();
+    for (const id of handledSet)
+      handledComments.set(`${automation.id}:${id}`, seenAt);
 
     // Oldest first, so whoever commented earliest gets answered first, capped.
-    const fresh = needsAction
+    const fresh = unknown
       .filter((c) => !handledSet.has(c.id))
       .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
       .slice(0, MAX_NEW_PER_SWEEP);
